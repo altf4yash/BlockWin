@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { useWallet } from '@tronweb3/tronwallet-adapter-react-hooks';
+import { useAuth } from '@/hooks/useAuth';
 import { getActiveTronConfig } from '@/lib/contracts';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -9,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
-import { Loader2, Send, Users, CheckCircle2, Wallet, RefreshCw } from 'lucide-react';
+import { Loader2, Send, Users, CheckCircle2, Wallet, RefreshCw, Inbox } from 'lucide-react';
 import { toast } from 'sonner';
 
 interface UserWithBalance {
@@ -24,13 +25,28 @@ interface UserWithBalance {
   approvalAmount: string;
 }
 
+interface PendingRequest {
+  id: string;
+  user_id: string;
+  wallet_address: string;
+  network: string;
+  requested_amount: string;
+  status: string;
+  admin_note: string | null;
+  created_at: string;
+}
+
 export function WithdrawalApproval() {
+  const { session } = useAuth();
   const { address: tronAddress, connected: isTronConnected } = useWallet();
   const [users, setUsers] = useState<UserWithBalance[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [selectedAll, setSelectedAll] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [txSuccess, setTxSuccess] = useState(false);
+  const [commonAmount, setCommonAmount] = useState('');
+  const [pendingRequests, setPendingRequests] = useState<PendingRequest[]>([]);
+  const [pendingLoading, setPendingLoading] = useState(false);
 
   const fetchUsers = useCallback(async () => {
     try {
@@ -66,6 +82,28 @@ export function WithdrawalApproval() {
   useEffect(() => {
     fetchUsers();
   }, [fetchUsers]);
+
+  const fetchPendingRequests = useCallback(async () => {
+    if (!session?.access_token) return;
+    setPendingLoading(true);
+    try {
+      const res = await fetch('/api/admin/withdrawal-requests?network=tron&status=pending', {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setPendingRequests(data.requests || []);
+      }
+    } catch {
+      setPendingRequests([]);
+    } finally {
+      setPendingLoading(false);
+    }
+  }, [session?.access_token]);
+
+  useEffect(() => {
+    fetchPendingRequests();
+  }, [fetchPendingRequests]);
 
   const handleSelectAll = (checked: boolean) => {
     setSelectedAll(checked);
@@ -135,15 +173,20 @@ export function WithdrawalApproval() {
   };
 
   const handleBatchApproval = async () => {
-    const selectedUsers = users.filter(u => u.selected && u.approvalAmount && parseFloat(u.approvalAmount) > 0);
-    
-    if (selectedUsers.length === 0) {
-      toast.error('Please select users and enter approval amounts');
+    const common = commonAmount ? parseFloat(commonAmount) : 0;
+    const selectedUsers = users.filter(u => u.selected);
+    const useCommon = common > 0 && selectedUsers.length > 0;
+    const withAmounts = useCommon
+      ? selectedUsers.map(u => ({ ...u, approvalAmount: commonAmount }))
+      : selectedUsers.filter(u => u.approvalAmount && parseFloat(u.approvalAmount) > 0);
+
+    if (withAmounts.length === 0) {
+      toast.error(useCommon ? 'Enter a common amount and select users' : 'Please select users and enter approval amounts');
       return;
     }
 
-    if (selectedUsers.length === 1) {
-      await handleSingleApproval(selectedUsers[0]);
+    if (withAmounts.length === 1) {
+      await handleSingleApproval(withAmounts[0]);
       return;
     }
 
@@ -160,9 +203,8 @@ export function WithdrawalApproval() {
       const tronConfig = getActiveTronConfig();
       const casinoContract = await tronWeb.contract().at(tronConfig.casinoDepositAddress);
       
-      // Addresses should already be in proper Base58 format (starting with 'T')
-      const addresses = selectedUsers.map(u => u.wallet_address);
-      const amounts = selectedUsers.map(u => Math.floor(parseFloat(u.approvalAmount) * 1e6));
+      const addresses = withAmounts.map(u => u.wallet_address);
+      const amounts = withAmounts.map(u => Math.floor(parseFloat(u.approvalAmount) * 1e6));
       
       // Call batchApproveWithdrawals on the CasinoDeposit contract
       const tx = await casinoContract.batchApproveWithdrawals(
@@ -175,9 +217,9 @@ export function WithdrawalApproval() {
       toast.success('Batch withdrawal approvals submitted!');
       setTxSuccess(true);
       
-      // Reset selections
       setUsers(prev => prev.map(u => ({ ...u, selected: false, approvalAmount: '' })));
       setSelectedAll(false);
+      setCommonAmount('');
     } catch (err: any) {
       console.error('Batch approval error:', err);
       toast.error(err.message || 'Failed to batch approve withdrawals');
@@ -262,6 +304,53 @@ export function WithdrawalApproval() {
               <div className="flex items-center gap-2 p-3 rounded-lg mb-4 bg-green-500/10 border border-green-500/20">
                 <CheckCircle2 className="h-4 w-4 text-green-400" />
                 <span className="text-green-400">Transaction submitted successfully!</span>
+              </div>
+            )}
+
+            <div className="mb-4 flex flex-wrap items-center gap-2">
+              <span className="text-sm text-muted-foreground">Common amount for selected (USDT):</span>
+              <Input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="e.g. 100"
+                value={commonAmount}
+                onChange={(e) => setCommonAmount(e.target.value)}
+                className="w-32 h-8 bg-background/50"
+              />
+              <span className="text-xs text-muted-foreground">Apply to all selected when batch approving</span>
+            </div>
+
+            {/* Pending withdrawal requests */}
+            {pendingRequests.length > 0 && (
+              <div className="mb-4 rounded-lg border border-white/5 overflow-hidden">
+                <div className="flex items-center justify-between px-3 py-2 bg-white/5 border-b border-white/5">
+                  <span className="text-sm font-medium flex items-center gap-2">
+                    <Inbox className="h-4 w-4 text-casino-brand" />
+                    Pending TRON withdrawal requests ({pendingRequests.length})
+                  </span>
+                  <Button variant="ghost" size="sm" onClick={fetchPendingRequests} disabled={pendingLoading}>
+                    {pendingLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                  </Button>
+                </div>
+                <Table>
+                  <TableHeader>
+                    <TableRow className="border-white/5 hover:bg-transparent">
+                      <TableHead>Wallet</TableHead>
+                      <TableHead>Amount</TableHead>
+                      <TableHead>Created</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {pendingRequests.map((req) => (
+                      <TableRow key={req.id} className="border-white/5">
+                        <TableCell className="font-mono text-xs">{req.wallet_address?.slice(0, 10)}...{req.wallet_address?.slice(-6)}</TableCell>
+                        <TableCell>{Number(req.requested_amount).toFixed(2)} USDT</TableCell>
+                        <TableCell className="text-muted-foreground text-xs">{new Date(req.created_at).toLocaleString()}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
               </div>
             )}
 
